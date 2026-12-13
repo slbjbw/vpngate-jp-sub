@@ -14,11 +14,34 @@ follows never gets a reply:
 That is protocol fingerprinting, not a config mistake. The handshake has to be
 initiated from outside, so every openvpn node gets
 
-    dialer-proxy: "<front group>"
+    dialer-proxy: "<front node name>"
 
-and the front group holds one or more already-working exits (an airport
-subscription, a self-hosted node, anything mihomo can dial). The node list
-itself stays public and shareable; the front stays local and private.
+**dialer-proxy must name a concrete proxy, NOT a proxy-group.** Pointing it at a
+group fails at config parse time:
+
+    level=fatal msg="Parse config error: proxy [JP-01-...] dialer-proxy [前置] not found"
+
+(verified 2026-12-14 against mihomo v1.19.34). So each openvpn node is pinned to
+ONE front, and load spreading across fronts happens by distributing the nodes
+round-robin over the available fronts rather than by putting a group in the
+dialer slot. Verified working end-to-end: with `dialer-proxy` set to a real SS
+node name, the delay probe on the openvpn node returned `{"delay":2661}`.
+
+Why it has to be done this way at all -- three control runs, all real:
+
+  A. Direct, official openvpn 2.6.19 client, no front:
+     "TCP connection established" then "Server poll timeout, restarting".
+     TCP is fine; the OpenVPN handshake packet never gets a reply.
+  B. Same node through the front over SOCKS:
+     "VERIFY OK: depth=0, CN=opengw.net"
+     "Control Channel: TLSv1.3"
+     "PUSH_REPLY ... ifconfig 10.211.1.49 10.211.1.50, redirect-gateway def1"
+     i.e. the handshake completes and the server hands out an address.
+  C. Container limit only: "Cannot open TUN/TAP dev /dev/net/tun: Permission
+     denied" -- irrelevant on Android, where the VPN client owns the tun.
+
+The node list itself stays public and shareable; the front stays local and
+private.
 
 USAGE
 -----
@@ -131,8 +154,12 @@ def main():
                          "a config whose openvpn nodes have nothing to dial through")
 
     front_names = [f["name"] for f in fronts]
-    for p in ovpn:
-        p["dialer-proxy"] = FRONT_GROUP
+    # Round-robin the fronts across the openvpn nodes. dialer-proxy only accepts
+    # a concrete proxy name (a group name is a fatal parse error), so spreading
+    # load means pinning different nodes to different fronts -- not putting a
+    # group in the dialer slot.
+    for i, p in enumerate(ovpn):
+        p["dialer-proxy"] = front_names[i % len(front_names)]
 
     # Front blocks go first so the reader sees the dependency before its users.
     cfg["proxies"] = fronts + proxies
@@ -141,16 +168,14 @@ def main():
     # "节点选择", ...) all point straight at the openvpn nodes, i.e. at handshakes
     # that die from inside China, and reusing them also collides on the name
     # "节点选择" (mihomo: "duplicate group name"). The merged config has exactly
-    # one meaningful path: select -> exit pool -> front -> out.
+    # one meaningful path: select -> exit pool -> (per-node front) -> out.
     exit_members = [p["name"] for p in ovpn]
 
     groups = [
-        {"name": FRONT_GROUP, "type": "url-test", "url": TEST_URL,
-         "interval": 300, "tolerance": 100, "proxies": front_names},
         {"name": EXIT_GROUP, "type": "url-test", "url": TEST_URL,
          "interval": 300, "lazy": False, "proxies": exit_members},
         {"name": "节点选择", "type": "select",
-         "proxies": [EXIT_GROUP, FRONT_GROUP, "DIRECT", "REJECT"]},
+         "proxies": [EXIT_GROUP] + front_names + ["DIRECT", "REJECT"]},
     ]
     cfg["proxy-groups"] = groups
 
