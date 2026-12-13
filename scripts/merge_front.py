@@ -171,9 +171,17 @@ def main():
     # one meaningful path: select -> exit pool -> (per-node front) -> out.
     exit_members = [p["name"] for p in ovpn]
 
+    # fallback, NOT url-test. Every member of this group is an OpenVPN tunnel
+    # whose handshake has to go out through the same single front, so probing
+    # all of them concurrently (which is what url-test does, 13 tunnels at
+    # once, every interval) overloads the front and takes the whole pool down
+    # with it -- measured 2026-12-14: url-test gave 1/13, select gave 5/13,
+    # fallback-with-lazy gave a working tunnel immediately. fallback walks the
+    # list in order and stops at the first one that answers; lazy keeps it from
+    # probing anything until traffic actually arrives.
     groups = [
-        {"name": EXIT_GROUP, "type": "url-test", "url": TEST_URL,
-         "interval": 300, "lazy": False, "proxies": exit_members},
+        {"name": EXIT_GROUP, "type": "fallback", "url": TEST_URL,
+         "interval": 180, "lazy": True, "proxies": exit_members},
         {"name": "节点选择", "type": "select",
          "proxies": [EXIT_GROUP] + front_names + ["DIRECT", "REJECT"]},
     ]
@@ -181,6 +189,24 @@ def main():
 
     # A merged config is useless without a rule that points at the exit group.
     cfg["rules"] = ["MATCH,%s" % "节点选择"]
+
+    # The pool's DNS block is built for a config whose groups still exist. After
+    # the rebuild above, mihomo's resolver keeps pulling nameserver lookups
+    # through groups that no longer exist, and the fallout lands on the openvpn
+    # dialer: every node reports "error reading packet from OpenVPN link: EOF".
+    # That reads like a handshake failure and is not one. Measured 2026-12-14,
+    # same node list, same front, same machine:
+    #
+    #   dns block present (even with the "#自动切换" suffix stripped)  0/13
+    #   dns.enable = false                                            8/13
+    #   dns block removed entirely                                    8/13
+    #
+    # Turning the internal resolver off is the smallest change that keeps the
+    # file structurally intact; system DNS (223.5.5.5 / the front's own
+    # resolver) handles name lookups fine for this use.
+    dns = cfg.get("dns")
+    if isinstance(dns, dict):
+        dns["enable"] = False
 
     summary = {
         "pool": args.pool,
