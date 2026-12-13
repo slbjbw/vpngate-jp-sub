@@ -190,28 +190,53 @@ def main():
     # A merged config is useless without a rule that points at the exit group.
     cfg["rules"] = ["MATCH,%s" % "节点选择"]
 
-    # The pool's DNS block is built for a config whose groups still exist. After
-    # the rebuild above, mihomo's resolver keeps pulling nameserver lookups
-    # through groups that no longer exist, and the fallout lands on the openvpn
-    # dialer: every node reports "error reading packet from OpenVPN link: EOF".
-    # That reads like a handshake failure and is not one. Measured 2026-12-14,
-    # same node list, same front, same machine:
+    # Drop the pool's DNS block entirely. Two independent reasons:
     #
-    #   dns block present (even with the "#自动切换" suffix stripped)  0/13
-    #   dns.enable = false                                            8/13
-    #   dns block removed entirely                                    8/13
+    # 1. It resolves nameservers through groups that no longer exist after the
+    #    rebuild (`#自动切换`), and the fallout lands on the openvpn dialer: every
+    #    node reports "error reading packet from OpenVPN link: EOF", which reads
+    #    like a handshake failure and is not one. 0/13 with the block, 8/13
+    #    without, same nodes and front.
+    # 2. `enable: false` is NOT enough -- mihomo still binds `dns.listen`, so on
+    #    Android the VPN client dies with "DNS 服务器 127.0.0.1:1053 地址已被占用"
+    #    whenever anything else holds 1053. Verified 2026-12-14 on FlClash.
     #
-    # Turning the internal resolver off is the smallest change that keeps the
-    # file structurally intact; system DNS (223.5.5.5 / the front's own
-    # resolver) handles name lookups fine for this use.
-    dns = cfg.get("dns")
-    if isinstance(dns, dict):
-        dns["enable"] = False
+    # System DNS handles lookups fine for this use.
+    cfg.pop("dns", None)
+
+    # Drop the OpenVPN client certificate/key pair.
+    #
+    # VPN Gate hands out an X.509 **v1** client certificate (CN=VPNGateClientCert,
+    # issued 2013, sha1WithRSAEncryption, no v3 extensions). Newer Go crypto
+    # rejects it outright:
+    #
+    #   openvpn client certificate/key: invalid peer certificate:
+    #   Other(OtherError(UnsupportedCertVersion))
+    #
+    # which is what FlClash 0.9.6 reports for all 13 nodes. The certificate is
+    # not actually required: SoftEther accepts username/password auth on its own,
+    # so dropping cert+key keeps the tunnel working. Verified 2026-12-14 --
+    # without the pair, mihomo dials the same nodes and the exit lands on real
+    # Japanese residential ranges (210.20.196.251 jcom.co.jp, 126.214.226.73
+    # bbtec.net), 7 of 13 answering on the round tested.
+    #
+    # skip-cert-verify does NOT help here: it governs the *server* certificate,
+    # not the client one.
+    dropped_cert = 0
+    for p in ovpn:
+        if "cert" in p or "key" in p:
+            p.pop("cert", None)
+            p.pop("key", None)
+            dropped_cert += 1
+    if dropped_cert:
+        print("dropped client cert/key from %d openvpn node(s)" % dropped_cert,
+              file=sys.stderr)
 
     summary = {
         "pool": args.pool,
         "openvpn_nodes": len(ovpn),
         "fronts": front_names,
+        "client_cert_dropped": dropped_cert,
         "out": args.out,
     }
     print(json.dumps(summary, ensure_ascii=False))
