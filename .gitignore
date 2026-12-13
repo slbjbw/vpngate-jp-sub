@@ -1,0 +1,7 @@
+# Merged configs carry live airport credentials -- never commit them.
+*.merged.yaml
+final*.yaml
+# ip-api verdict cache is regenerated per run
+scripts/ip_check_cache.json
+__pycache__/
+*.pyc

@@ -1,0 +1,117 @@
+name: Refresh VPN Gate JP/KR subscription
+
+on:
+  schedule:
+    # Every 6 hours. Volunteer nodes come and go all day; a 6h cadence keeps the
+    # list within a half-life window without burning runner minutes for nothing.
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      country:
+        description: 'Country pools (comma list, e.g. JP or JP,KR)'
+        required: false
+        default: 'JP,KR'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: refresh-sub
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install deps
+        run: pip install --quiet pyyaml
+
+      - name: Fetch VPN Gate list (this runner is overseas)
+        run: |
+          set -euo pipefail
+          curl -fsSL --max-time 90 --retry 3 --retry-delay 5 \
+            https://www.vpngate.net/api/iphone/ -o vpngate.csv
+          LINES=$(wc -l < vpngate.csv)
+          echo "fetched $LINES lines"
+          # <10 lines means the API answered with an error page or a truncated
+          # body; refuse to generate a pool from that.
+          if [ "$LINES" -le 10 ]; then
+            echo "::error::VPN Gate list too short ($LINES lines) - aborting"
+            exit 1
+          fi
+
+      - name: Build Mihomo subscription
+        env:
+          COUNTRIES: ${{ github.event.inputs.country || 'JP,KR' }}
+        run: |
+          set -euo pipefail
+          python3 scripts/build_clash.py \
+            --csv vpngate.csv \
+            --country "$COUNTRIES" \
+            --top-n 10 \
+            --tcp-only \
+            --out sub/vpngate-jp-kr.yaml
+
+      - name: Drop endpoints that no longer answer
+        # A TCP connect from the runner is a weak but honest liveness check.
+        # If too few survive, this step exits non-zero and the subscription is
+        # left as-is -- a broken run must never overwrite a working file.
+        run: |
+          python3 scripts/filter_alive.py \
+            --in sub/vpngate-jp-kr.yaml \
+            --out sub/vpngate-jp-kr.yaml \
+            --timeout 4 --attempts 2 --min-keep 4
+
+      - name: Validate with a real Mihomo core
+        run: |
+          set -euo pipefail
+          VER=$(curl -fsSL --max-time 30 \
+            https://api.github.com/repos/MetaCubeX/mihomo/releases/latest \
+            | python3 -c 'import json,sys;print(json.load(sys.stdin)["tag_name"].lstrip("v"))')
+          echo "mihomo $VER"
+          URL="https://github.com/MetaCubeX/mihomo/releases/download/v${VER}/mihomo-linux-amd64-v${VER}.gz"
+          curl -fsSL --max-time 180 "$URL" -o mihomo.gz
+          gunzip -f mihomo.gz && chmod +x mihomo
+          ./mihomo -v
+          ./mihomo -t -d . -f sub/vpngate-jp-kr.yaml
+
+      - name: Commit if changed
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add sub/vpngate-jp-kr.yaml
+          if git diff --cached --quiet; then
+            echo "no change"
+            exit 0
+          fi
+          git commit -m "refresh: vpngate pool $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Pool status"
+            echo '```'
+            python3 - <<'PY'
+          import yaml
+          try:
+              d = yaml.safe_load(open('sub/vpngate-jp-kr.yaml'))
+          except Exception as e:
+              print('cannot read subscription:', e); raise SystemExit
+          ps = d.get('proxies') or []
+          print('nodes:', len(ps))
+          for p in ps:
+              print(' ', p.get('name'), p.get('server'), p.get('port'), p.get('proto'))
+          print('groups:', [g.get('name') for g in d.get('proxy-groups') or []])
+          PY
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
